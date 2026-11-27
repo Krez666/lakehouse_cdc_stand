@@ -1,0 +1,26 @@
+{
+  "name": "shop-cdc-3",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "database.hostname": "postgres",
+    "database.port": "5432",
+    "database.user": "debezium",
+    "database.password": "debezium",
+    "database.dbname": "shop",
+    "plugin.name": "pgoutput",
+    "publication.name": "dbz_shop_pub",
+    "publication.autocreate.mode": "disabled",
+    "slot.name": "dbz_shop_cdc3_slot",
+    "topic.prefix": "dbz",
+    "table.include.list": "public.orders,public.customers,public.product,public.product_price",
+    "signal.data.collection": "public.dbz_signal",
+    "snapshot.mode": "initial",
+    "decimal.handling.mode": "string",
+    "tombstones.on.delete": "false",
+    "heartbeat.interval.ms": "10000",
+    "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "key.converter.schemas.enable": "false",
+    "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "value.converter.schemas.enable": "false"
+  }
+}

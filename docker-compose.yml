@@ -1,0 +1,362 @@
+# =============================================================================
+# Data Lakehouse — локальный стенд для отработки сценариев эксплуатации
+#   Silo (S3) · Postgres · Kafka · Kafka Connect/Debezium · Nessie · Spark ·
+#   Trino · [Airflow — по профилю "airflow"]
+#
+# Подъём ядра:            docker compose up -d
+# Вместе с Airflow:       docker compose --profile airflow up -d
+# Полный сброс данных:    docker compose down -v   (удалит ВСЁ: бакет, БД, Kafka)
+#
+# Бюджет RAM: ядро под нагрузкой ~7-8 ГБ (сумма лимитов ~12 ГБ), с Airflow +~1.5 ГБ.
+# =============================================================================
+name: lakehouse
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # Silo — S3-совместимое хранилище (community-форк MinIO, образ pgsty/silo).
+  # Совместим по S3 API, переменным MINIO_* и портам 9000/9001.
+  # Внутри docker-сети endpoint = http://silo:9000 (path-style, без TLS).
+  # ---------------------------------------------------------------------------
+  silo:
+    image: pgsty/silo:RELEASE.2026-09-16T00-00-00Z   # пин к уже скачанному тегу; :latest тоже работает
+    container_name: lakehouse-silo
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-lakehouse}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-lakehouse123}
+    ports:
+      - "9000:9000"                   # S3 API
+      - "9001:9001"                   # Web Console
+    volumes:
+      - silo-data:/data               # здесь будут parquet + манифесты + metadata.json
+    mem_limit: 512m
+    healthcheck:                      # штатная проба самого образа (curl в нём НЕТ)
+      test: ["CMD", "silo", "healthcheck", "ready"]
+      interval: 30s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    restart: unless-stopped
+
+  # Одноразовая джоба: создаёт бакет `lakehouse`.
+  # Iceberg (S3FileIO) НЕ создаёт бакеты сам — поэтому это обязательный шаг.
+  silo-init:
+    image: pgsty/mc:latest             # mc (MinIO/Silo-клиент), 73 МБ — уже есть локально
+    container_name: lakehouse-silo-init
+    depends_on:
+      silo:
+        condition: service_healthy
+    # идемпотентно: ждём S3, создаём бакет lakehouse (если ещё нет)
+    entrypoint: >
+      sh -c "until mc alias set silo http://silo:9000 ${S3_ACCESS_KEY:-lakehouse} ${S3_SECRET_KEY:-lakehouse123}; do sleep 1; done;
+             mc mb --ignore-existing silo/lakehouse"
+    restart: "no"
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL — три роли в одном контейнере (экономия RAM):
+  #   БД shop    — источник CDC (Этап 2)
+  #   БД nessie  — version store каталога Nessie (принципиально для Сценария D)
+  #   БД airflow — metadata DB Airflow
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16.15-bookworm   # уже есть локально
+    container_name: lakehouse-postgres
+    # параметры для логической репликации (Debezium, Этап 2)
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_replication_slots=4
+      - -c
+      - max_wal_senders=4
+      - -c
+      - max_slot_wal_keep_size=2GB   # защита диска, если слот Debezium "залипнет"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5433:5432"                  # наружу на 5433, чтобы не спорить с локальным PG
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      - ./postgres/initdb:/docker-entrypoint-initdb.d:ro   # выполняется ТОЛЬКО на пустом volume
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Nessie — git-подобный catalog для Iceberg.
+  # Хранение в Postgres (POSTGRESQL version store): рестарт контейнера НЕ теряет
+  # каталог — это важно для Сценария D. INMEMORY-вариант закомментирован.
+  # ---------------------------------------------------------------------------
+  nessie:
+    image: ghcr.io/projectnessie/nessie:0.99.0
+    container_name: lakehouse-nessie
+    environment:
+      # ВНИМАНИЕ: в 0.9x store-тип задаётся JAVA-константой enum, ЧУВСТВИТЕЛЬНОЙ к регистру:
+      # JDBC2 / IN_MEMORY / ... (и POSTGRESQL, и jdbc2 из старых туториалов не работают!)
+      NESSIE_VERSION_STORE_TYPE: JDBC2
+      # Nessie 0.9x (Quarkus 3.x): named-datasource схема. Старые переменные
+      # QUARKUS_DATASOURCE_POSTGRES_* игнорируются — см. WARN Jdbc2BackendBuilder.
+      NESSIE_VERSION_STORE_PERSIST_JDBC_DATASOURCE: postgresql
+      QUARKUS_DATASOURCE_POSTGRESQL_DB_KIND: postgresql
+      QUARKUS_DATASOURCE_POSTGRESQL_JDBC_URL: jdbc:postgresql://postgres:5432/nessie
+      QUARKUS_DATASOURCE_POSTGRESQL_USERNAME: nessie
+      QUARKUS_DATASOURCE_POSTGRESQL_PASSWORD: nessie
+      # Аварийный вариант (данные живут до первого рестарта — не для Сценария D):
+      # NESSIE_VERSION_STORE_TYPE: in-memory
+    ports:
+      - "19120:19120"                # REST API: /api/v1 и /api/v2
+    depends_on:
+      postgres:
+        condition: service_healthy
+    mem_limit: 768m
+    # healthcheck НАМЕРЕННО не задан: у образа Nessie (Jib) нет шелла/curl,
+    # CMD-SHELL-проба уронит статус контейнера. Проверять с хоста:
+    #   curl http://localhost:19120/api/v1/branches
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Kafka 3.9 (KRaft, single-node, без ZooKeeper).
+  # PLAINTEXT://kafka:9092 — для контейнеров; EXTERNAL://localhost:29092 — с хоста.
+  # ---------------------------------------------------------------------------
+  kafka:
+    image: apache/kafka:3.9.0
+    container_name: lakehouse-kafka
+    user: root                        # свежий named volume принадлежит root — иначе не запишет
+    environment:
+      CLUSTER_ID: "lkG2kkSmR-2fZ5hKvLh-Qw"      # фиксированный id кластера KRaft
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:29093,EXTERNAL://:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_DEFAULT_REPLICATION_FACTOR: 1       # внутренние топики Connect создаются с RF=1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: "-Xms512m -Xmx768m"
+    ports:
+      - "29092:29092"
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    mem_limit: 1280m
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list > /dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Kafka Connect (образ Debezium — PostgreSQL-коннектор уже внутри).
+  # REST API: http://localhost:8083 . Регистрация коннекторов — Этап 2.
+  # ---------------------------------------------------------------------------
+  connect:
+    image: quay.io/debezium/connect:3.0.2.Final
+    container_name: lakehouse-connect
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      GROUP_ID: lakehouse-connect
+      CONFIG_STORAGE_TOPIC: _connect_configs
+      OFFSET_STORAGE_TOPIC: _connect_offsets
+      STATUS_STORAGE_TOPIC: _connect_status
+      CONFIG_STORAGE_REPLICATION_FACTOR: "1"     # обязательно для single-broker
+      OFFSET_STORAGE_REPLICATION_FACTOR: "1"
+      STATUS_STORAGE_REPLICATION_FACTOR: "1"
+      KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      CONNECT_KEY_CONVERTER_SCHEMAS_ENABLE: "false"    # компактный JSON без блока "schema"
+      CONNECT_VALUE_CONVERTER_SCHEMAS_ENABLE: "false"  # для наглядности событий в Этапе 2
+      KAFKA_HEAP_OPTS: "-Xms512m -Xmx1200m"
+    ports:
+      - "8083:8083"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    mem_limit: 1600m
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8083/ > /dev/null || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Spark standalone: master + worker. Интеграция Iceberg/Nessie/S3 — в
+  # ./spark/conf/spark-defaults.conf (монтируется в master; jar-ы драйвер
+  # сам раздаёт воркеру). Отправная точка джобов — exec в spark-master.
+  # ---------------------------------------------------------------------------
+  spark-master:
+    image: apache/spark:3.5.1-python3     # PySpark внутри; spark-py деприкейтнут после v3.4.0
+    container_name: lakehouse-spark-master
+    user: root                        # ivy-volume принадлежит root
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+    environment:
+      SPARK_NO_DAEMONIZE: "true"      # процесс остаётся на переднем плане — корректный restart
+    ports:
+      - "8080:8080"                   # Master UI
+      - "4040:4040"                   # Spark UI джоба (драйвер живёт в этом контейнере)
+    volumes:
+      - ./spark/conf/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf:ro
+      - ./spark/jobs:/opt/jobs:ro
+      - spark-ivy:/tmp/.ivy2          # кэш jar-ов: первый запуск качает ~1-3 мин
+    depends_on:
+      nessie:
+        condition: service_started    # у Nessie нет healthcheck (см. выше)
+      silo-init:
+        condition: service_completed_successfully   # бакет создан до первого коммита
+    mem_limit: 1536m
+    restart: unless-stopped
+
+  spark-worker:
+    image: apache/spark:3.5.1-python3
+    container_name: lakehouse-spark-worker
+    user: root
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077 --cores 2 --memory 2g
+    environment:
+      SPARK_NO_DAEMONIZE: "true"
+    ports:
+      - "8081:8081"                   # Worker UI
+    depends_on:
+      - spark-master
+    mem_limit: 3072m
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Trino — один контейнер (coordinator + worker в одной JVM).
+  # Каталог `iceberg` → Nessie; данные читаются из Silo через native S3 client.
+  # Внутри контейнера порт 8080, наружу 9090 (8080 на хосте занят Spark UI).
+  # ---------------------------------------------------------------------------
+  trino:
+    image: trinodb/trino:479          # уже есть локально; Nessie-каталог встроен с ~431
+    container_name: lakehouse-trino
+    ports:
+      - "9090:8080"
+    volumes:
+      - ./trino/etc/iceberg.properties:/etc/trino/catalog/iceberg.properties:ro
+    depends_on:
+      nessie:
+        condition: service_started
+      silo:
+        condition: service_healthy
+    mem_limit: 3g
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/v1/status > /dev/null || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 25s
+    restart: unless-stopped
+
+  # ===========================================================================
+  # Airflow (profile "airflow"): LocalExecutor + Postgres metadata DB.
+  #   docker compose --profile airflow up -d
+  # ===========================================================================
+  airflow-init:
+    profiles: ["airflow"]
+    image: apache/airflow:2.10.5-python3.11
+    container_name: lakehouse-airflow-init
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        airflow db migrate
+        airflow users create -u admin -p admin -f Data -l Engineer -r Admin -e admin@lakehouse.local || true
+    environment: &airflow-env
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/dags
+      AIRFLOW__WEBSERVER__WORKERS: "1"          # экономим RAM
+      AIRFLOW__CORE__DAGBAG_IMPORT_TIMEOUT: "60"
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - airflow-logs:/opt/airflow/logs
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  airflow-webserver:
+    profiles: ["airflow"]
+    image: apache/airflow:2.10.5-python3.11
+    container_name: lakehouse-airflow-web
+    command: webserver
+    environment: *airflow-env
+    ports:
+      - "9095:8080"                   # наружу 9095: 8080 на хосте делят Spark/Trino-схема
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - airflow-logs:/opt/airflow/logs
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/health > /dev/null || exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+    restart: unless-stopped
+
+  airflow-scheduler:
+    profiles: ["airflow"]
+    image: apache/airflow:2.10.5-python3.11
+    container_name: lakehouse-airflow-scheduler
+    command: scheduler
+    environment: *airflow-env
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - airflow-logs:/opt/airflow/logs
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    mem_limit: 1g
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Альтернатива master+worker: ОДИН контейнер Spark в local-mode.
+  # Экономит ~1 ГБ RAM. Закомментируй spark-master/spark-worker и раскомментируй
+  # этот блок. Джобы тогда запускаются так:
+  #   docker compose exec spark /opt/spark/bin/spark-submit \
+  #     --master 'local[*]' /opt/jobs/hello_lakehouse.py
+  # ---------------------------------------------------------------------------
+  # spark:
+  #   image: apache/spark:3.5.1-python3
+  #   container_name: lakehouse-spark
+  #   user: root
+  #   command: sleep infinity
+  #   ports:
+  #     - "4040:4040"
+  #   volumes:
+  #     - ./spark/conf/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf:ro
+  #     - ./spark/jobs:/opt/jobs:ro
+  #     - spark-ivy:/tmp/.ivy2
+  #   depends_on:
+  #     - nessie
+  #   mem_limit: 3g
+  #   restart: unless-stopped
+
+volumes:
+  silo-data:        # объекты Iceberg: parquet + манифесты + metadata.json
+  pg-data:          # БД shop / nessie / airflow
+  kafka-data:
+  spark-ivy:        # кэш jar-ов (iceberg, nessie, aws sdk)
+  airflow-logs:
