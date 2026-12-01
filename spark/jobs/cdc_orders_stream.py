@@ -25,6 +25,7 @@ from pyspark.sql.types import (LongType, StringType, StructField, StructType)
 BOOTSTRAP = "kafka:9092"
 CHECKPOINT = "file:///opt/spark/work-dir/_checkpoints/cdc_orders_raw"
 MODE = sys.argv[1] if len(sys.argv) > 1 else "stream"   # stream | once
+TRIGGER_SEC = sys.argv[2] if len(sys.argv) > 2 else "10"  # интервал micro-batch; короткий -> мелкие файлы (Сценарий A)
 
 # --- payload-схемы (JsonConverter без schemas -> задаём явно) ------------------
 # decimal.handling.mode=string -> NUMERIC строкой; TIMESTAMPTZ -> ISO-строка.
@@ -137,6 +138,6 @@ query = (
 if MODE == "once":
     query = query.trigger(availableNow=True)      # обработать всё накопившееся и завершиться
 else:
-    query = query.trigger(processingTime="10 seconds")
+    query = query.trigger(processingTime=f"{TRIGGER_SEC} seconds")
 
 query.start().awaitTermination()
